@@ -160,6 +160,7 @@ HTTP 服务器，整合路由、中间件和网络层，提供一键启动的高
 | `useBody(before, after)`                              | before/after: 同步前后处理器                         | `void`          | 添加需读请求 body 的同步中间件                           |
 | `useBody(name, before, after)`                        | name/before/after                                    | `void`          | 添加命名需读请求 body 的同步中间件                       |
 | `enableSsl(certFile, keyFile)`                        | certFile: 证书文件路径<br>keyFile: 私钥文件路径      | `void`          | 启用 SSL/TLS                                             |
+| `sslContext()`                                        | 无                                                   | `std::shared_ptr<SslContext>` | 取 `enableSsl()` 建好的 SSL 上下文；未启用时为空，用来调 `setMinProtocolVersion()` 这类启动前参数 |
 | `enableHttp2(options)`                               | options: `Http2Options`，默认值可省略                | `void`          | 启用 TLS H2 候选实现；仅 H2 构建提供，启动前调用          |
 | `listen(endpoint)`                                    | ep: 监听地址（`tcp::endpoint`）                      | `void`          | 设置监听地址（仅监听该 IP）                              |
 | `listen(ip, port)`                                    | ip: IP 字符串<br>port: 端口号                        | `void`          | 设置监听 IP + 端口                                       |
@@ -1797,7 +1798,16 @@ SSL/TLS 上下文配置封装。
 | `loadPrivateKey(keyFile)`   | keyFile: 私钥文件路径  | `void`          | 加载服务端私钥（PEM）    |
 | `loadCaCertificate(caFile)` | caFile: CA 证书路径    | `void`          | 加载 CA 证书             |
 | `setVerifyPeer(verify)`     | verify: 是否验证对端   | `void`          | 设置对端验证             |
+| `setMinProtocolVersion(v)`  | v: OpenSSL 版本常量    | `bool`          | 设置 TLS 最低协议版本    |
 | `native()`                  | 无                     | `ssl::context&` | 获取底层 Asio SSL 上下文 |
+
+`setMinProtocolVersion(int version)` 把底层 `SSL_CTX` 的最低协议版本钉死，用于只接受 TLS 1.3 之类的场景：
+
+- 参数用 OpenSSL 的版本常量（`TLS1_VERSION` / `TLS1_2_VERSION` / `TLS1_3_VERSION` 等），只接受 `TLS1_VERSION`～`TLS1_3_VERSION` 这一段。0（OpenSSL 用来清空设置）、负数和超出范围的值一律拒绝。
+- 返回 `bool`，**不抛异常**：版本非法、OpenSSL 拒绝（例如已设的上限比它更低）或者配置已冻结时返回 `false`。
+- 不调用时完全不动 `SSL_CTX`，沿用 `boost::asio::ssl::context` 构造时的默认下限。
+- 开了 HTTP/2 的构建里，必须在 `freezeServerHttpProtocolConfig()` 之前调用，冻结后再调返回 `false`。没开 H2 的构建里没有冻结这一说，任何时候都能调。
+- 和 H2 的关系：H2 冻结时会把下限抬到 TLS 1.2，只会往上抬、不会压低。所以设了 1.3 的保持不变，设了 1.0 的会被抬到 1.2（这是原有的 H2 行为）。
 
 ---
 

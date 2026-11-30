@@ -4,8 +4,8 @@
  */
 
 #include "SslContext.h"
+#include <openssl/ssl.h>
 #ifdef HICAL_HAS_HTTP2
-	#include <openssl/ssl.h>
 	#include <span>
 	#include <string_view>
 #endif
@@ -158,6 +158,23 @@ namespace hical
 		{
 			ctx_.set_verify_mode(boost::asio::ssl::verify_none);
 		}
+	}
+
+	bool SslContext::setMinProtocolVersion(int version) noexcept
+	{
+#ifdef HICAL_HAS_HTTP2
+		// 冻结语义只在开了 H2 的构建里存在，这里跟 setServerHttpProtocolMode 保持一致的窗口
+		if (serverHttpProtocolConfigFrozen_)
+		{
+			return false;
+		}
+#endif
+		// 只放行 TLS1.0 ~ TLS1.3；0 是 OpenSSL 用来「清空设置」的值，跟其它越界值一起挡掉
+		if (version < TLS1_VERSION || version > TLS1_3_VERSION)
+		{
+			return false;
+		}
+		return SSL_CTX_set_min_proto_version(ctx_.native_handle(), version) == 1;
 	}
 
 #ifdef HICAL_HAS_HTTP2

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`SslContext::setMinProtocolVersion()`**：把 `SSL_CTX` 的最低 TLS 协议版本钉死，用来只接受 TLS 1.3 这类较新的客户端。参数收 OpenSSL 的 `TLS1_VERSION`～`TLS1_3_VERSION` 常量，返回 `bool` 不抛异常：版本非法（含 0、负数、越界）、OpenSSL 拒绝、或者开了 H2 且已 `freezeServerHttpProtocolConfig()` 时返回 `false`。不调用时不动现有行为。和 H2 冻结的关系是只抬不压——H2 会把下限抬到 1.2，显式设的 1.3 保持不变，设的 1.0 被抬成 1.2，维持原来的 H2 语义。
+- **`HttpServer::sslContext()`**：把 `enableSsl()` 建好的 `SslContext` 暴露出来，拿它调 `setMinProtocolVersion()` 之类的启动前参数，不用给 `enableSsl()` 加参数。未启用 TLS 时返回空指针，启用后与服务器内部持有的是同一个实例。
+
 ## [2.7.3] - 2026-11-19
 
 ### Added

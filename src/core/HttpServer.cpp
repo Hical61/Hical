@@ -394,6 +394,11 @@ namespace hical
 		sslCtx_->loadPrivateKey(keyFile);
 	}
 
+	std::shared_ptr<SslContext> HttpServer::sslContext() const noexcept
+	{
+		return sslCtx_;
+	}
+
 #ifdef HICAL_HAS_HTTP2
 	void HttpServer::enableHttp2(Http2Options options)
 	{

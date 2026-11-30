@@ -195,6 +195,14 @@ namespace hical
 		 */
 		void enableSsl(const std::string& certFile, const std::string& keyFile);
 
+		/**
+		 * @brief 获取 enableSsl() 建好的 SSL 上下文
+		 * 想调 setMinProtocolVersion() 这类必须在 start() 之前生效的参数，从这里拿到实例再改。
+		 * start() 之后 H2 构建会冻结协议配置，那时再调只能在冻结窗口外被拒。
+		 * @return 未调用 enableSsl() 时为空；否则与服务器内部持有的是同一个实例
+		 */
+		[[nodiscard]] std::shared_ptr<SslContext> sslContext() const noexcept;
+
 #ifdef HICAL_HAS_HTTP2
 		/**
 		 * @brief 设置 HTTP/2 资源配置，必须在 start() 之前调用

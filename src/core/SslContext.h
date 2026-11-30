@@ -58,6 +58,14 @@ namespace hical
 		 */
 		void setVerifyPeer(bool verifyPeer);
 
+		/**
+		 * @brief 设置 TLS 最低协议版本；不调用时沿用 OpenSSL 默认
+		 * 开了 HTTP/2 的构建里，必须在 freezeServerHttpProtocolConfig() 之前调用。
+		 * @param version OpenSSL 版本常量，只接受 TLS1_VERSION 到 TLS1_3_VERSION 这一段
+		 * @return 设置成功返回 true；版本非法、OpenSSL 拒绝（比如已设的上限更低）或配置已冻结时返回 false，不抛异常
+		 */
+		[[nodiscard]] bool setMinProtocolVersion(int version) noexcept;
+
 #ifdef HICAL_HAS_HTTP2
 		/**
 		 * @brief 设置服务端协议策略；默认 H1，冻结后不可修改

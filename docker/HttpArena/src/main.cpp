@@ -928,14 +928,109 @@ static void registerAsyncDbRoute(HttpServer& server)
 constexpr std::string_view kTlsCertPath = "/certs/server.crt";
 constexpr std::string_view kTlsKeyPath = "/certs/server.key";
 
+namespace
+{
+
+	// 连接上限：HttpArena 的 CON-1M 档要挂 100 万条 keep-alive，原来写死的 65535 不够用，
+	// 开放成环境变量，压测时按档位拉高即可，不用重新编译。
+	constexpr std::string_view kMaxConnectionsEnv = "HICAL_MAX_CONNECTIONS";
+	constexpr size_t kDefaultBenchMaxConnections = 65535;
+
+	// 本机压测实测：空闲明文连接常驻内存约 11.1 KiB/条。这是空闲态的数字
+	// （readBuf 借还 + PMR 缓冲懒分配之后），TLS 连接会明显更高——ssl::stream 一构造
+	// 就吃掉两块 17KB 的 TLS 记录缓冲，所以下面的估算只能当明文下限看，不是 TLS 的承诺。
+	// 没用 HttpServer::recommendedMaxConnections()：那个只是按 16KB/50KB 粗估的推荐助手，
+	// 还封顶 100 万，拿它反推内存意义不大，这里用实测量单独算。
+	constexpr double kMeasuredIdleKiBPerConnection = 11.1;
+	constexpr size_t kBytesPerKiB = 1024;
+	constexpr double kBytesPerGiB = 1024.0 * 1024.0 * 1024.0;
+
+	/**
+	 * @brief 解析 HICAL_MAX_CONNECTIONS，任何非法输入都回退到默认上限
+	 * 没设或空串直接沿用默认，不吭声；写了内容但解析不了（非数字、0、负数、溢出、带尾巴）
+	 * 才回退并打 WARN，免得写了不生效还查不出为什么。
+	 * 不抛异常——bench 服务器起不来比连接数不对更糟。
+	 * @return 实际生效的最大连接数
+	 */
+	size_t parseMaxConnections()
+	{
+		const char* raw = std::getenv(kMaxConnectionsEnv.data());
+		if (raw == nullptr || *raw == '\0')
+		{
+			return kDefaultBenchMaxConnections;
+		}
+
+		size_t parsed = 0;
+		// parseDecimal 走 from_chars：无符号下 "-1" 和溢出都会失败，带尾巴也不认
+		if (!parseDecimal(raw, parsed) || parsed == 0)
+		{
+			HICAL_LOG_WARN("{}={} 不是合法的连接数（正整数），沿用默认 {}",
+						   kMaxConnectionsEnv,
+						   raw,
+						   kDefaultBenchMaxConnections);
+			return kDefaultBenchMaxConnections;
+		}
+		return parsed;
+	}
+
+	// HttpArena 的 CON-1M-TLS 档，压测客户端只提供 TLS 1.3；服务端下限不卡到 1.3 的话整档握手全失败。
+	constexpr std::string_view kTlsMin13Env = "HICAL_TLS_MIN_13";
+
+	/**
+	 * @brief 解析 HICAL_TLS_MIN_13，这是个布尔开关
+	 * 只有 "1" 才算开。没设、空串按不开处理，不吭声；给了别的非空值（"true"、"yes" 之类）
+	 * 也按不开，但打一条 WARN 说明只认 "1"，免得写了不生效还查不出为什么。
+	 * @return 是否要把 TLS 实例的最低协议版本锁到 1.3
+	 */
+	bool parseTlsMin13Enabled()
+	{
+		const char* raw = std::getenv(kTlsMin13Env.data());
+		if (raw == nullptr || *raw == '\0')
+		{
+			return false;
+		}
+		if (std::string_view(raw) == "1")
+		{
+			return true;
+		}
+		HICAL_LOG_WARN("{}={} 只认 \"1\"，其它值按不开启处理", kTlsMin13Env, raw);
+		return false;
+	}
+
+	/**
+	 * @brief 把 OpenSSL 的协议版本常量转成人看的字符串
+	 * @param version SSL_CTX_get_min_proto_version() 的返回值
+	 * @return 已知版本返回 "1.0"~"1.3"，0 表示没显式设过，其它值原样转数
+	 */
+	std::string tlsVersionName(long version)
+	{
+		switch (version)
+		{
+			case TLS1_VERSION:
+				return "1.0";
+			case TLS1_1_VERSION:
+				return "1.1";
+			case TLS1_2_VERSION:
+				return "1.2";
+			case TLS1_3_VERSION:
+				return "1.3";
+			default:
+				// tls_server 构造时下限就是 TLS1.0，正常走不到这里；真有别的数就原样打出来
+				return std::to_string(version);
+		}
+	}
+
+} // namespace
+
 /**
  * @brief 统一施加 benchmark 运行时配置
  * 两个实例（明文 8080 / TLS 8081）共用同一套极限值，保证负载下的行为一致。
  * @param server 目标实例（注册路由、尚未 start）
+ * @param maxConnections 最大并发连接数（由 HICAL_MAX_CONNECTIONS 解析而来）
  */
-static void configureBenchmark(HttpServer& server)
+static void configureBenchmark(HttpServer& server, size_t maxConnections)
 {
-	server.setMaxConnections(65535);
+	server.setMaxConnections(maxConnections);
 	server.setIdleTimeout(0);
 	server.setGcInterval(0);
 	server.setMaxBodySize(32ULL * 1024 * 1024); // 32MB 大文件上传
@@ -965,6 +1060,15 @@ int main()
 		}
 	}
 
+	// 连接上限：两个实例（明文 8080 / TLS 8081）共用同一个值，压测档位靠环境变量调
+	const size_t maxConnections = parseMaxConnections();
+	const double estimatedGiB =
+		static_cast<double>(maxConnections) * kMeasuredIdleKiBPerConnection * kBytesPerKiB / kBytesPerGiB;
+	HICAL_LOG_INFO("[bench] maxConnections={} estimated={:.1f} GiB", maxConnections, estimatedGiB);
+
+	// TLS 1.3 锁定开关只在 TLS 实例真起来时才有意义，这里先解析，后面按实例是否启动决定怎么记日志
+	const bool lockTls13 = parseTlsMin13Enabled();
+
 	// 加载数据集（挂载卷 /data/dataset.json）
 	if (!loadDataset("/data/dataset.json"))
 	{
@@ -977,7 +1081,7 @@ int main()
 #ifdef HICAL_HAS_PGSQL
 	registerAsyncDbRoute(server); // async-db 只挂明文，TLS 端口不测 DB
 #endif                            // HICAL_HAS_PGSQL
-	configureBenchmark(server);
+	configureBenchmark(server, maxConnections);
 
 	// ── TLS 8081 实例（证书/私钥存在才建）────────────────────────────────
 	// 官方 runner 只在 TLS profile 才挂 /certs；缺失时降级为单明文实例，不启用 TLS。
@@ -988,7 +1092,21 @@ int main()
 		tlsServer.emplace(8081, tlsThreads);
 		registerRoutes(*tlsServer);
 		tlsServer->enableSsl(std::string(kTlsCertPath), std::string(kTlsKeyPath));
-		configureBenchmark(*tlsServer);
+		configureBenchmark(*tlsServer, maxConnections);
+
+		// TLS 1.3 锁定：在 enableSsl() 之后、start() 之前改。bench 从不调 enableHttp2()，
+		// 所以 start() 里的 H2 冻结分支根本进不去，设什么就留什么。
+		// enableSsl() 成功就一定有上下文（失败会抛），这里直接拿。
+		auto sslCtx = tlsServer->sslContext();
+		if (lockTls13 && !sslCtx->setMinProtocolVersion(TLS1_3_VERSION))
+		{
+			HICAL_LOG_WARN("[bench] TLS 1.3 锁定失败，CON-1M-TLS 档会被 TLS 校验卡住");
+		}
+		// 只打印实际生效的下限。boost 的 tls_server 构造器自己就把下限设成 TLS1.0 了
+		// （context.ipp 里 SSL_CTX_set_min_proto_version(handle_, TLS1_VERSION)），
+		// 所以不锁的时候这里打出来是 1.0，不是「OpenSSL 默认 0」。
+		const long actualMin = SSL_CTX_get_min_proto_version(sslCtx->native().native_handle());
+		HICAL_LOG_INFO("[bench] TLS 8081 minProtoVersion={}", tlsVersionName(actualMin));
 
 		// TLS 实例后台跑，明文实例占主线程。两者各注册的 signal_set 都会收到
 		// SIGINT/SIGTERM 并各自 gracefulStop → stop() → run() 返回。
@@ -997,6 +1115,14 @@ int main()
 			{
 				tlsServer->start();
 			});
+	}
+	else if (lockTls13)
+	{
+		// 证书没挂上，TLS 实例压根没起，HICAL_TLS_MIN_13=1 自然不会有任何效果，明说避免误判
+		HICAL_LOG_WARN("{} 已开启，但没找到证书 {} / {}，TLS 实例未启用，锁定不会生效",
+					   kTlsMin13Env,
+					   kTlsCertPath,
+					   kTlsKeyPath);
 	}
 
 	// 主线程跑明文实例（阻塞直到信号触发 stop）

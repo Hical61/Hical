@@ -15,17 +15,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Clone Hical 项目源码（包含 HttpArena benchmark 文件在 docker/HttpArena/ 下）
+# HICAL_REF 既能填分支名也能填 commit SHA——提 PR 时 pin 到固定 commit 才能复现跑分，
+# 所以这里不用 git clone --branch（那个不认 SHA）
 ARG HICAL_REPO=https://github.com/Hical61/Hical.git
 ARG HICAL_REF=main
 
 WORKDIR /src
-RUN git clone --depth 1 --branch ${HICAL_REF} ${HICAL_REPO} .
+RUN git init . && \
+    git remote add origin ${HICAL_REPO} && \
+    git fetch --depth 1 origin ${HICAL_REF} && \
+    git checkout FETCH_HEAD
 
 # 编译 benchmark 服务器
 # - HttpArena 硬件支持 io_uring，因此不设 HICAL_DISABLE_IO_URING
 # - -march=native -mtune=native 让编译器做 CPU 级别优化
-RUN git clone --depth 1 --branch ${HICAL_REF} ${HICAL_REPO} .
-
 RUN cmake -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER=gcc-14 \
@@ -47,6 +50,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/build/httparena_server /server
+
+# HttpArena 的 runner 只会给 async-db/fortunes 注入 DATABASE_*，没有给普通档位传
+# 自定义环境变量的通道（见 HttpArena scripts/lib/framework.sh 的 docker run 组装）。
+# 所以档位参数只能在这里固化：
+#   - 连接上限默认 65535，长连接档要攥 100 万条，这里直接给足，其余档位用不到也无害
+#   - CON-1M-TLS 需要 TLS 1.3，锁上；其它 TLS 档客户端本来就支持 1.3，不冲突
+ENV HICAL_MAX_CONNECTIONS=1200000
+ENV HICAL_TLS_MIN_13=1
 
 EXPOSE 8080
 
