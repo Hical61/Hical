@@ -71,7 +71,10 @@ namespace
 				&& X509_gmtime_adj(X509_getm_notBefore(certificate.get()), -60)
 				&& X509_gmtime_adj(X509_getm_notAfter(certificate.get()), 24 * 60 * 60)
 				&& X509_set_pubkey(certificate.get(), key) == 1);
-		auto* name = X509_get_subject_name(certificate.get());
+		// OpenSSL 4.0 起 X509_get_subject_name 返回 const 指针，3.x 还是非 const。
+		// 这里拿到的是刚 new 出来、还没签发的证书的 subject，本来就可写，
+		// 所以用 const_cast 抹掉 4.0 加的 const，两个版本都能编。
+		auto* name = const_cast<X509_NAME*>(X509_get_subject_name(certificate.get()));
 		require(
 			X509_NAME_add_entry_by_txt(name,
 									   "CN",
