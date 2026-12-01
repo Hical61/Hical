@@ -76,26 +76,37 @@ jobs:
     timeout-minutes: 3
     permissions:
       contents: read
-      pull-requests: read
     outputs:
       needed: ${{ steps.filter.outputs.code }}
     steps:
+      # 拿不到 base 的 tree 就没法 diff，所以这里要全量历史。
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: dorny/paths-filter@v3
+      # 仓库的 Actions 策略是 selected，白名单里没有 dorny/paths-filter，
+      # 引用它会让整个 workflow 在解析阶段就 startup_failure（0 个 job，
+      # 页面上什么错都不给）。所以这里用 git diff 自己判断，不依赖第三方 action。
+      # 判定规则跟原来的 filters 等价：除了 md / docs / .claude / LICENSE /
+      # .gitignore / .dockerignore，碰到任何一个别的文件就认为要跑契约测试。
+      - name: 判断改动是不是只碰了文档
         id: filter
-        with:
-          filters: |
-            code:
-              - '**'
-              - '!*.md'
-              - '!**/*.md'
-              - '!docs/**'
-              - '!.claude/**'
-              - '!LICENSE'
-              - '!.gitignore'
-              - '!.dockerignore'
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          changed=$(git diff --name-only "$base" HEAD)
+          if [ -n "$changed" ]; then
+            echo "改动的文件："
+            echo "$changed"
+          fi
+          if [ -z "$changed" ]; then
+            # 空 diff 不该算「改了代码」，否则一个空 PR 也要跑 75 分钟契约测试
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          elif echo "$changed" | grep -qvE '\.md$|^docs/|^\.claude/|^LICENSE$|^\.gitignore$|^\.dockerignore$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
 
   native-contract-smoke:
     name: Native JSON contract smoke
